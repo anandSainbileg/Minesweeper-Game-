@@ -1,0 +1,132 @@
+module Main where
+
+import Minesweeper
+import Graphics.UI.Threepenny.Core
+import qualified Graphics.UI.Threepenny as UI
+import Control.Monad (void, when)
+import Data.IORef
+
+main :: IO ()
+main = startGUI defaultConfig setup
+
+setup :: Window -> UI ()
+setup window = do
+    return window # set title "Minesweeper"
+
+    -- Initialize game state
+    let board = initializeEmptyBoard 9 9
+    boardWithMines <- liftIO $ placeMines 10 (0, 0) board
+    let finalBoard = calculateAdjacency boardWithMines
+    boardRef <- liftIO $ newIORef finalBoard
+    flagModeRef <- liftIO $ newIORef False
+    gameOverRef <- liftIO $ newIORef False
+
+    -- UI Elements
+    container <- UI.div #. "container"
+    statusMessage <- UI.div #. "status" # set text "Game in Progress"
+    flagButton <- mkFlagButton flagModeRef
+    getBody window #+ [element statusMessage, element flagButton, element container]
+
+    -- Initial Grid
+    refreshGrid window boardRef flagModeRef gameOverRef container statusMessage
+
+mkFlagButton :: IORef Bool -> UI Element
+mkFlagButton flagModeRef = do
+    btn <- UI.button #. "flag-button" # set text "Flag Mode: Off"
+    on UI.click btn $ \_ -> do
+        liftIO $ modifyIORef flagModeRef not
+        isFlagMode <- liftIO $ readIORef flagModeRef
+        void $ element btn # set text ("Flag Mode: " ++ if isFlagMode then "On" else "Off")
+    return btn
+
+mkGrid :: Window -> IORef Board -> IORef Bool -> IORef Bool -> Element -> Element -> UI Element
+mkGrid window boardRef flagModeRef gameOverRef container statusMessage = do
+    board <- liftIO $ readIORef boardRef
+    rows <- mapM (mkRow window boardRef flagModeRef gameOverRef statusMessage) (zip board [0..])
+    UI.div #. "grid" #+ map element rows
+
+mkRow :: Window -> IORef Board -> IORef Bool -> IORef Bool -> Element -> ([Cell], Int) -> UI Element
+mkRow window boardRef flagModeRef gameOverRef statusMessage (row, r) = do
+    cells <- mapM (mkCell window boardRef flagModeRef gameOverRef statusMessage r) (zip row [0..])
+    UI.div #. "row" #+ map element cells
+
+mkCell :: Window -> IORef Board -> IORef Bool -> IORef Bool -> Element -> Int -> (Cell, Int) -> UI Element
+mkCell window boardRef flagModeRef gameOverRef statusMessage row (cell, col) = do
+    let cellIdStr = cellId row col
+    btn <- UI.button #. "cell" # set text (cellDisplay cell) # set UI.id_ cellIdStr
+    on UI.click btn $ \_ -> do
+        gameOver <- liftIO $ readIORef gameOverRef
+        if gameOver
+            then return () -- Ignore clicks if the game is over
+            else do
+                board <- liftIO $ readIORef boardRef
+                isFlagMode <- liftIO $ readIORef flagModeRef
+                let (newBoard, result) =
+                        if isFlagMode
+                            then (toggleFlag row col board, Nothing)
+                            else let (nb, res) = openCell row col board in (nb, Just res)
+                liftIO $ writeIORef boardRef newBoard
+                case result of
+                    Just True -> do -- Hit a mine
+                        liftIO $ writeIORef gameOverRef True
+                        void $ element statusMessage # set text "Game Over"
+                        revealAllMines window boardRef
+                    Just False -> do -- Opened a safe cell
+                        when (allNonMineCellsOpened newBoard) $ do
+                            liftIO $ writeIORef gameOverRef True
+                            void $ element statusMessage # set text "You Win!"
+                        refreshCell window boardRef row col
+                    Nothing -> refreshCell window boardRef row col -- Toggled flag
+    return btn
+
+refreshGrid :: Window -> IORef Board -> IORef Bool -> IORef Bool -> Element -> Element -> UI ()
+refreshGrid window boardRef flagModeRef gameOverRef container statusMessage = do
+    gameOver <- liftIO $ readIORef gameOverRef
+    if gameOver
+        then return ()
+        else do
+            void $ element container # set children []
+            newGrid <- mkGrid window boardRef flagModeRef gameOverRef container statusMessage
+            void $ element container # set children [newGrid]
+
+cellDisplay :: Cell -> String
+cellDisplay cell = case state cell of
+    Unopened -> "."
+    Flagged  -> "F"
+    Opened   -> if isMine cell then "*" else show (adjacentMines cell)
+
+allNonMineCellsOpened :: Board -> Bool
+allNonMineCellsOpened board =
+    all (\cell -> isMine cell || state cell == Opened) (concat board)
+
+toggleFlag :: Int -> Int -> Board -> Board
+toggleFlag row col board =
+    let toggle cell = if state cell == Flagged then cell { state = Unopened }
+                      else if state cell == Unopened then cell { state = Flagged }
+                      else cell
+    in map (\(rIdx, row') -> if rIdx == row
+                                then map (\(cIdx, cell) -> if cIdx == col then toggle cell else cell) (zip [0..] row')
+                                else row') (zip [0..] board)
+
+cellId :: Int -> Int -> String
+cellId row col = "cell-" ++ show row ++ "-" ++ show col
+
+revealAllMines :: Window -> IORef Board -> UI ()
+revealAllMines window boardRef = do
+    board <- liftIO $ readIORef boardRef
+    let cells = concatMap (\(r, row) -> map (\(c, cell) -> (r, c, cell)) (zip [0..] row)) (zip [0..] board)
+    mapM_ revealMine cells
+  where
+    revealMine (row, col, cell)
+        | isMine cell = refreshCell window boardRef row col
+        | otherwise = return ()
+
+refreshCell :: Window -> IORef Board -> Int -> Int -> UI ()
+refreshCell window boardRef row col = do
+    board <- liftIO $ readIORef boardRef
+    let cell = (board !! row) !! col
+    let cellText = cellDisplay cell
+    mCellButton <- getElementById window (cellId row col)
+    case mCellButton of
+        Just cellButton -> void $ element cellButton # set text cellText
+        Nothing -> return ()
